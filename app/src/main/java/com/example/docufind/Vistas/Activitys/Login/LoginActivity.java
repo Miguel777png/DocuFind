@@ -1,5 +1,6 @@
 package com.example.docufind.Vistas.Activitys.Login;
 
+import android.content.ContentValues;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.database.Cursor;
@@ -22,10 +23,9 @@ import com.example.docufind.R;
 import com.example.docufind.Vistas.Activitys.Navegation.MainActivity;
 import com.example.docufind.database.DocuFindContract;
 import com.example.docufind.database.DocuFindDbHelper;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -33,12 +33,12 @@ public class LoginActivity extends AppCompatActivity {
 
     private EditText editgetMail, editgetPassword;
     private AppCompatButton btnLogin, btnredirectReg;
+    private FirebaseAuth mAuth;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Protección de pantalla con FLAG_SECURE
         getWindow().setFlags(
                 WindowManager.LayoutParams.FLAG_SECURE,
                 WindowManager.LayoutParams.FLAG_SECURE
@@ -52,6 +52,8 @@ public class LoginActivity extends AppCompatActivity {
             v.setPadding(systemBars.left, systemBars.top, systemBars.right, systemBars.bottom);
             return insets;
         });
+
+        mAuth = FirebaseAuth.getInstance();
 
         editgetMail = findViewById(R.id.editgetMail);
         editgetPassword = findViewById(R.id.editgetPassword);
@@ -68,96 +70,107 @@ public class LoginActivity extends AppCompatActivity {
     }
 
     /**
-     * Valida credenciales de usuario consultando la base de datos en segundo plano mediante ExecutorService.
+     * Autentica las credenciales mediante FirebaseAuth y sincroniza la sesión local en SQLite.
      */
     private void procesarLogin() {
-        // 1. Validaciones en Hilo Principal
         String correo = editgetMail.getText().toString().trim();
         String password = editgetPassword.getText().toString().trim();
 
         if (correo.isEmpty() || password.isEmpty()) {
-            Toast.makeText(LoginActivity.this, "¡Error! Los campos no pueden estar vacíos", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "¡Error! Los campos no pueden estar vacíos", Toast.LENGTH_SHORT).show();
             return;
         }
 
         if (!correo.matches("^[a-zA-Z0-9._%+-]+@gmail\\.com$")) {
-            Toast.makeText(LoginActivity.this, "Error: El correo no cumple con el formato requerido", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Error: El correo no cumple con el formato requerido", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        // Hashing de la contraseña ingresada para comparar con SQLite
-        String passwordHash = hashPasswordSHA256(password);
+        btnLogin.setEnabled(false);
+
+        // 1. Autenticación en Firebase Authentication
+        mAuth.signInWithEmailAndPassword(correo, password)
+                .addOnSuccessListener(authResult -> {
+                    FirebaseUser firebaseUser = mAuth.getCurrentUser();
+                    if (firebaseUser != null) {
+                        sincronizarSesionLocal(firebaseUser);
+                    }
+                })
+                .addOnFailureListener(e -> {
+                    btnLogin.setEnabled(true);
+                    Toast.makeText(LoginActivity.this, "¡Error! Credenciales inválidas: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+    }
+
+    /**
+     * Obtiene o crea el registro local del usuario en SQLite para mantener integridad referencial
+     * en publicaciones locales y guarda los datos en SharedPreferences.
+     */
+    private void sincronizarSesionLocal(FirebaseUser firebaseUser) {
+        String correo = firebaseUser.getEmail();
+        String nombreFirebase = (firebaseUser.getDisplayName() != null && !firebaseUser.getDisplayName().isEmpty())
+                ? firebaseUser.getDisplayName()
+                : (correo != null ? correo.split("@")[0] : "Usuario");
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Handler handler = new Handler(Looper.getMainLooper());
 
-        // 2. Consulta a SQLite en Hilo Secundario
         executor.execute(() -> {
             DocuFindDbHelper dbHelper = new DocuFindDbHelper(LoginActivity.this);
-            SQLiteDatabase db = dbHelper.getReadableDatabase();
+            SQLiteDatabase db = dbHelper.getWritableDatabase();
 
-            String[] projection = { DocuFindContract.TablaUsuarios.COLUMN_ID };
-            String selection = DocuFindContract.TablaUsuarios.COLUMN_MAIL + " = ? AND " +
-                    DocuFindContract.TablaUsuarios.COLUMN_PASSWORD + " = ? AND " +
-                    DocuFindContract.TablaUsuarios.COLUMN_STATE + " = 1";
-            String[] selectionArgs = { correo, passwordHash };
+            int localUserId = -1;
+            String nombreLocal = nombreFirebase;
 
             Cursor cursor = db.query(
                     DocuFindContract.TablaUsuarios.TABLE_NAME,
-                    projection,
-                    selection,
-                    selectionArgs,
+                    new String[]{DocuFindContract.TablaUsuarios.COLUMN_ID, DocuFindContract.TablaUsuarios.COLUMN_NAME},
+                    DocuFindContract.TablaUsuarios.COLUMN_MAIL + " = ?",
+                    new String[]{correo},
                     null, null, null
             );
 
-            int userId = -1;
-            if (cursor != null && cursor.moveToFirst()) {
-                userId = cursor.getInt(cursor.getColumnIndexOrThrow(DocuFindContract.TablaUsuarios.COLUMN_ID));
+            if (cursor != null) {
+                if (cursor.moveToFirst()) {
+                    localUserId = cursor.getInt(0);
+                    nombreLocal = cursor.getString(1);
+                }
                 cursor.close();
+            }
+
+            // Si el usuario existe en Firebase pero aún no en este dispositivo, lo creamos en SQLite
+            if (localUserId == -1) {
+                ContentValues values = new ContentValues();
+                values.put(DocuFindContract.TablaUsuarios.COLUMN_NAME, nombreFirebase);
+                values.put(DocuFindContract.TablaUsuarios.COLUMN_MAIL, correo);
+                values.put(DocuFindContract.TablaUsuarios.COLUMN_PASSWORD, "FIREBASE_MANAGED");
+                values.put(DocuFindContract.TablaUsuarios.COLUMN_STATE, 1);
+                values.put(DocuFindContract.TablaUsuarios.COLUMN_ROLE, 2);
+
+                long insertedId = db.insert(DocuFindContract.TablaUsuarios.TABLE_NAME, null, values);
+                localUserId = (int) insertedId;
             }
             db.close();
 
-            final int finalUserId = userId;
+            final int finalUserId = localUserId;
+            final String finalNombre = nombreLocal;
 
-            // 3. Respuesta de UI en Hilo Principal
             handler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
 
-                if (finalUserId != -1) {
-                    SharedPreferences preferences = getSharedPreferences("UserSession", MODE_PRIVATE);
-                    SharedPreferences.Editor editor = preferences.edit();
-                    editor.putBoolean("isLoggedIn", true);
-                    editor.putInt("loggedUserId", finalUserId);
-                    editor.apply();
+                SharedPreferences preferences = getSharedPreferences("UserSession", MODE_PRIVATE);
+                SharedPreferences.Editor editor = preferences.edit();
+                editor.putBoolean("isLoggedIn", true);
+                editor.putInt("loggedUserId", finalUserId);
+                editor.putString("firebaseUid", firebaseUser.getUid());
+                editor.putString("loggedUserName", finalNombre);
+                editor.apply();
 
-                    Intent intent = new Intent(LoginActivity.this, MainActivity.class);
-                    intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
-                    startActivity(intent);
-                    finish();
-                } else {
-                    Toast.makeText(LoginActivity.this, "¡Error! Credenciales inválidas", Toast.LENGTH_SHORT).show();
-                }
+                Intent intent = new Intent(LoginActivity.this, MainActivity.class);
+                intent.addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
+                startActivity(intent);
+                finish();
             });
         });
-    }
-
-    /**
-     * Genera un hash SHA-256 a partir del texto plano de la contraseña.
-     */
-    private String hashPasswordSHA256(String data) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(data.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
-            }
-            return hexString.toString();
-        } catch (NoSuchAlgorithmException e) {
-            e.printStackTrace();
-            return data;
-        }
     }
 }

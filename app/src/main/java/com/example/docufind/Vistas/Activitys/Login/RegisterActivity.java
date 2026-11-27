@@ -19,10 +19,14 @@ import com.example.docufind.R;
 import com.example.docufind.database.DocuFindContract;
 import com.example.docufind.database.DocuFindDbHelper;
 import com.google.android.material.textfield.TextInputEditText;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
+import com.google.firebase.auth.UserProfileChangeRequest;
+import com.google.firebase.database.DatabaseReference;
+import com.google.firebase.database.FirebaseDatabase;
 
-import java.nio.charset.StandardCharsets;
-import java.security.MessageDigest;
-import java.security.NoSuchAlgorithmException;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -30,6 +34,8 @@ public class RegisterActivity extends AppCompatActivity {
 
     private TextInputEditText editNombreUsuario, editCorreo, editPassword;
     private AppCompatButton btnRegistrarse, btnIrLogin;
+    private FirebaseAuth mAuth;
+    private DatabaseReference mDatabase;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -37,7 +43,6 @@ public class RegisterActivity extends AppCompatActivity {
         EdgeToEdge.enable(this);
         setContentView(R.layout.activity_register);
 
-        // Protección de pantalla con FLAG_SECURE
         getWindow().setFlags(
                 WindowManager.LayoutParams.FLAG_SECURE,
                 WindowManager.LayoutParams.FLAG_SECURE
@@ -49,6 +54,9 @@ public class RegisterActivity extends AppCompatActivity {
             return insets;
         });
 
+        mAuth = FirebaseAuth.getInstance();
+        mDatabase = FirebaseDatabase.getInstance().getReference();
+
         editNombreUsuario = findViewById(R.id.editTextText);
         editCorreo = findViewById(R.id.editTextText2);
         editPassword = findViewById(R.id.editTextText3);
@@ -56,15 +64,14 @@ public class RegisterActivity extends AppCompatActivity {
         btnIrLogin = findViewById(R.id.button);
 
         btnRegistrarse.setOnClickListener(v -> registrarNuevoUsuario());
-
         btnIrLogin.setOnClickListener(v -> finish());
     }
 
     /**
-     * Valida el formulario de registro y realiza la inserción en SQLite en segundo plano encriptando la contraseña.
+     * Valida el formulario, crea el usuario en Firebase Authentication, registra su nodo
+     * en Realtime Database y sincroniza una copia sin contraseña en SQLite.
      */
     private void registrarNuevoUsuario() {
-        // 1. Validaciones en Hilo Principal
         String nombre = editNombreUsuario.getText().toString().trim();
         String correo = editCorreo.getText().toString().trim();
         String password = editPassword.getText().toString().trim();
@@ -75,17 +82,56 @@ public class RegisterActivity extends AppCompatActivity {
         }
 
         if (!correo.matches("^[a-zA-Z0-9._%+-]+@gmail\\.com$")) {
-            Toast.makeText(RegisterActivity.this, "Error: El correo no cumple con el formato", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Error: El correo debe tener formato @gmail.com", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        // Aplicación del algoritmo SHA-256 a la contraseña
-        String passwordHash = hashPasswordSHA256(password);
+        if (password.length() < 6) {
+            Toast.makeText(this, "La contraseña debe tener al menos 6 caracteres", Toast.LENGTH_SHORT).show();
+            return;
+        }
 
+        btnRegistrarse.setEnabled(false);
+
+        // 1. Registro seguro en Firebase Authentication
+        mAuth.createUserWithEmailAndPassword(correo, password)
+                .addOnCompleteListener(this, task -> {
+                    if (task.isSuccessful()) {
+                        FirebaseUser user = mAuth.getCurrentUser();
+                        if (user != null) {
+                            // Asignar displayName al perfil de FirebaseAuth
+                            UserProfileChangeRequest profileUpdates = new UserProfileChangeRequest.Builder()
+                                    .setDisplayName(nombre)
+                                    .build();
+                            user.updateProfile(profileUpdates);
+
+                            // 2. Guardar nodo de usuario en Firebase Realtime Database
+                            Map<String, Object> datosUsuario = new HashMap<>();
+                            datosUsuario.put("uid", user.getUid());
+                            datosUsuario.put("nombre", nombre);
+                            datosUsuario.put("correo", correo);
+                            datosUsuario.put("estado", 1);
+                            datosUsuario.put("rol", 2);
+
+                            mDatabase.child("usuarios").child(user.getUid()).setValue(datosUsuario);
+
+                            // 3. Sincronizar perfil en SQLite local (sin contraseña) en segundo plano
+                            guardarUsuarioEnSQLiteLocal(nombre, correo);
+                        }
+                    } else {
+                        btnRegistrarse.setEnabled(true);
+                        String errorMsg = (task.getException() != null)
+                                ? task.getException().getMessage()
+                                : "Error al registrar en Firebase";
+                        Toast.makeText(RegisterActivity.this, "Fallo: " + errorMsg, Toast.LENGTH_LONG).show();
+                    }
+                });
+    }
+
+    private void guardarUsuarioEnSQLiteLocal(String nombre, String correo) {
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Handler handler = new Handler(Looper.getMainLooper());
 
-        // 2. Inserción a SQLite en Hilo Secundario
         executor.execute(() -> {
             DocuFindDbHelper dbHelper = new DocuFindDbHelper(RegisterActivity.this);
             SQLiteDatabase db = dbHelper.getWritableDatabase();
@@ -93,44 +139,21 @@ public class RegisterActivity extends AppCompatActivity {
             ContentValues values = new ContentValues();
             values.put(DocuFindContract.TablaUsuarios.COLUMN_NAME, nombre);
             values.put(DocuFindContract.TablaUsuarios.COLUMN_MAIL, correo);
-            values.put(DocuFindContract.TablaUsuarios.COLUMN_PASSWORD, passwordHash);
+            values.put(DocuFindContract.TablaUsuarios.COLUMN_PASSWORD, "FIREBASE_MANAGED");
             values.put(DocuFindContract.TablaUsuarios.COLUMN_STATE, 1);
             values.put(DocuFindContract.TablaUsuarios.COLUMN_ROLE, 2);
 
-            long newRowId = db.insert(DocuFindContract.TablaUsuarios.TABLE_NAME, null, values);
+            db.insert(DocuFindContract.TablaUsuarios.TABLE_NAME, null, values);
             db.close();
 
-            // 3. Respuesta de UI en Hilo Principal
             handler.post(() -> {
                 if (isFinishing() || isDestroyed()) return;
-
-                if (newRowId != -1) {
-                    Toast.makeText(RegisterActivity.this, "¡Cuenta creada con éxito!", Toast.LENGTH_SHORT).show();
-                    finish();
-                } else {
-                    Toast.makeText(RegisterActivity.this, "Error al crear la cuenta", Toast.LENGTH_SHORT).show();
-                }
+                // Cerramos sesión automática tras registro para que inicie sesión explícitamente,
+                // o puedes navegar directo a MainActivity si prefieres autologin.
+                mAuth.signOut();
+                Toast.makeText(RegisterActivity.this, "¡Cuenta creada con éxito!", Toast.LENGTH_SHORT).show();
+                finish();
             });
         });
-    }
-
-    /**
-     * Genera un hash SHA-256 a partir del texto plano de la contraseña.
-     */
-    private String hashPasswordSHA256(String data) {
-        try {
-            MessageDigest digest = MessageDigest.getInstance("SHA-256");
-            byte[] hash = digest.digest(data.getBytes(StandardCharsets.UTF_8));
-            StringBuilder hexString = new StringBuilder();
-            for (byte b : hash) {
-                String hex = Integer.toHexString(0xff & b);
-                if (hex.length() == 1) hexString.append('0');
-                hexString.append(hex);
-            }
-            return hexString.toString();
-        } catch (NoSuchAlgorithmException e) {
-            e.printStackTrace();
-            return data;
-        }
     }
 }
