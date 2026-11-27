@@ -43,7 +43,15 @@ import com.example.docufind.Modelos.Publicacion;
 import com.example.docufind.R;
 import com.example.docufind.database.DocuFindContract;
 import com.example.docufind.database.DocuFindDbHelper;
+import com.example.docufind.database.SupabaseStorageHelper;
 import com.google.android.material.floatingactionbutton.FloatingActionButton;
+import com.google.firebase.auth.FirebaseAuth;
+import com.google.firebase.auth.FirebaseUser;
+import com.google.firebase.database.DataSnapshot;
+import com.google.firebase.database.DatabaseError;
+import com.google.firebase.database.DatabaseReference;
+import com.google.firebase.database.FirebaseDatabase;
+import com.google.firebase.database.ValueEventListener;
 
 import java.io.File;
 import java.io.FileOutputStream;
@@ -51,15 +59,17 @@ import java.io.InputStream;
 import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 /**
  * Fragmento principal para gestionar y visualizar las publicaciones del usuario en DocuFind.
- * Implementa concurrencia multihilo (ExecutorService), seguridad de almacenamiento (FileProvider),
- * consultas parametrizadas SQLite y protección de pantalla en RAM (FLAG_SECURE).
+ * Implementa arquitectura híbrida (SQLite local + Supabase Storage + Firebase Realtime Database),
+ * concurrencia multihilo (ExecutorService), FileProvider y protección de pantalla (FLAG_SECURE).
  */
 public class HomeFragment extends Fragment implements PublicacionAdapter.OnPublicacionListener {
 
@@ -74,7 +84,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
     private Button btnAdjuntarPdf;
     private Button btnTomarFoto;
 
-
     private Uri uriArchivoSeleccionado = null;
     private List<CategoriaItem> listaCategoriasCrear;
     private List<CategoriaItem> listaCategoriasFiltro;
@@ -83,6 +92,7 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
     private Button btnAdjuntarEdicionRef;
 
     private Uri uriCamaraTemporal = null;
+
     private static class CategoriaItem {
         int id;
         String nombre;
@@ -115,7 +125,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
                 if (result.getResultCode() == Activity.RESULT_OK && result.getData() != null) {
                     uriArchivoSeleccionado = result.getData().getData();
 
-
                     if (btnAdjuntarPdf != null) btnAdjuntarPdf.setText("✓ PDF Listo");
                     if (btnTomarFoto != null) btnTomarFoto.setText("📷 Tomar Foto");
 
@@ -124,14 +133,12 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
             }
     );
 
-
     private final ActivityResultLauncher<Intent> cameraLauncher = registerForActivityResult(
             new ActivityResultContracts.StartActivityForResult(),
             result -> {
                 if (result.getResultCode() == Activity.RESULT_OK) {
                     if (uriCamaraTemporal != null) {
                         uriArchivoSeleccionado = uriCamaraTemporal;
-
 
                         if (btnTomarFoto != null) btnTomarFoto.setText("✓ Foto Lista");
                         if (btnAdjuntarPdf != null) btnAdjuntarPdf.setText("📄 Adjuntar PDF");
@@ -212,21 +219,15 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         return view;
     }
 
-    /**
-     * Lanza un Intent implícito para abrir la cámara nativa del dispositivo.
-     */
     private void abrirCamara() {
         Intent takePictureIntent = new Intent(MediaStore.ACTION_IMAGE_CAPTURE);
 
-        // Generar archivo y URI temporal antes de lanzar la cámara
         File archivoFoto = crearArchivoImagenTemporal();
         if (archivoFoto != null) {
             String authority = requireContext().getPackageName() + ".fileprovider";
             uriCamaraTemporal = FileProvider.getUriForFile(requireContext(), authority, archivoFoto);
 
             takePictureIntent.putExtra(MediaStore.EXTRA_OUTPUT, uriCamaraTemporal);
-
-            // Dar permisos de lectura/escritura a la cámara sobre la URI de FileProvider
             takePictureIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
 
             try {
@@ -252,12 +253,10 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         }
     }
 
-
     @Override
     public void onResume() {
         super.onResume();
 
-        // Aplicación de FLAG_SECURE: bloquea capturas de pantalla y oculta la vista previa en Apps Recientes
         if (getActivity() != null) {
             getActivity().getWindow().setFlags(
                     WindowManager.LayoutParams.FLAG_SECURE,
@@ -271,15 +270,11 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
     @Override
     public void onPause() {
         super.onPause();
-        // Limpieza opcional de la bandera al salir de este Fragment para no afectar otras vistas
         if (getActivity() != null) {
             getActivity().getWindow().clearFlags(WindowManager.LayoutParams.FLAG_SECURE);
         }
     }
 
-    /**
-     * Carga las categorías activas desde la base de datos SQLite en segundo plano y puebla los Spinners en el Main Thread.
-     */
     private void cargarCategoriasSpinners() {
         listaCategoriasCrear = new ArrayList<>();
         listaCategoriasFiltro = new ArrayList<>();
@@ -328,7 +323,8 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
     }
 
     /**
-     * Valida el formulario en el Hilo Principal, procesa la copia física del archivo y ejecuta la transacción SQLite en segundo plano.
+     * Guarda la publicación en SQLite local, sube el archivo físico a Supabase Storage
+     * y registra el nodo en Firebase Realtime Database usando push().getKey().
      */
     private void crearPublicacion() {
         String mensaje = etMensaje.getText().toString().trim();
@@ -350,14 +346,28 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         CategoriaItem categoriaSeleccionada = (CategoriaItem) spinnerCategoria.getSelectedItem();
         SharedPreferences prefs = requireActivity().getSharedPreferences("UserSession", Context.MODE_PRIVATE);
         int idUsuario = prefs.getInt("loggedUserId", -1);
+        String nombreUsuario = prefs.getString("loggedUserName", "Usuario");
+        String uidFirebase = prefs.getString("firebaseUid", "");
+
+        FirebaseUser currentUser = FirebaseAuth.getInstance().getCurrentUser();
+        if (currentUser != null) {
+            uidFirebase = currentUser.getUid();
+            if (currentUser.getDisplayName() != null && !currentUser.getDisplayName().isEmpty()) {
+                nombreUsuario = currentUser.getDisplayName();
+            }
+        }
 
         if (idUsuario == -1) {
             Toast.makeText(getContext(), "Error: Sesión no válida", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        // Snapshot seguro de las variables globales antes de delegar a segundo plano
         Uri uriActual = uriArchivoSeleccionado;
+        final String finalNombreUsuario = nombreUsuario;
+        final String finalUidFirebase = uidFirebase;
+
+        btnPublicar.setEnabled(false);
+        Toast.makeText(getContext(), "Subiendo publicación a la nube...", Toast.LENGTH_SHORT).show();
 
         ExecutorService executor = Executors.newSingleThreadExecutor();
         Handler handler = new Handler(Looper.getMainLooper());
@@ -367,20 +377,27 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
 
             String nombreArchivo = obtenerNombreArchivo(uriActual);
             if (nombreArchivo == null) {
-                nombreArchivo = "doc_" + System.currentTimeMillis();
+                nombreArchivo = "doc_" + System.currentTimeMillis() + ".jpg";
             }
 
+            // 1. Guardar archivo físico en almacenamiento interno local
             String rutaFisica = guardarArchivoEnAlmacenamiento(uriActual, nombreArchivo);
-
             if (rutaFisica == null) {
                 handler.post(() -> {
                     if (getContext() != null && isAdded()) {
-                        Toast.makeText(getContext(), "Error al guardar el archivo", Toast.LENGTH_SHORT).show();
+                        btnPublicar.setEnabled(true);
+                        Toast.makeText(getContext(), "Error al guardar el archivo local", Toast.LENGTH_SHORT).show();
                     }
                 });
                 return;
             }
 
+            // 2. Subir archivo físico a Supabase Storage y obtener URL HTTPS pública
+            File archivoFisico = new File(rutaFisica);
+            String nombreLimpioNube = System.currentTimeMillis() + "_" + nombreArchivo.replaceAll("[^a-zA-Z0-9._-]", "_");
+            String urlPublicaNube = SupabaseStorageHelper.subirArchivo(archivoFisico, nombreLimpioNube);
+
+            // 3. Persistir respaldo local en SQLite
             DocuFindDbHelper dbHelper = new DocuFindDbHelper(getContext());
             SQLiteDatabase db = dbHelper.getWritableDatabase();
             String fecha = new SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.getDefault()).format(new Date());
@@ -412,17 +429,40 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
             }
             db.close();
 
+            // 4. Guardar en Firebase Realtime Database usando push().getKey()
+            if (exitoInsercion && urlPublicaNube != null) {
+                DatabaseReference pubRef = FirebaseDatabase.getInstance().getReference("publicaciones");
+                String pushKey = pubRef.push().getKey();
+
+                if (pushKey != null) {
+                    Publicacion pubNube = new Publicacion(
+                            pushKey,
+                            mensaje,
+                            finalNombreUsuario,
+                            nombreArchivo,
+                            urlPublicaNube,
+                            finalUidFirebase,
+                            categoriaSeleccionada.id
+                    );
+                    pubRef.child(pushKey).setValue(pubNube);
+                }
+            }
+
             final boolean finalExito = exitoInsercion;
+            final boolean subidoANube = (urlPublicaNube != null);
 
             handler.post(() -> {
                 if (getContext() == null || !isAdded()) return;
+                btnPublicar.setEnabled(true);
 
                 if (finalExito) {
-                    Toast.makeText(getContext(), "¡Publicación creada con éxito!", Toast.LENGTH_SHORT).show();
+                    String msgExito = subidoANube
+                            ? "¡Publicación sincronizada en la nube!"
+                            : "Guardado en modo local (sin conexión a nube)";
+                    Toast.makeText(getContext(), msgExito, Toast.LENGTH_SHORT).show();
 
                     etMensaje.setText("");
                     uriArchivoSeleccionado = null;
-
 
                     if (btnAdjuntarPdf != null) btnAdjuntarPdf.setText("📄 Adjuntar PDF");
                     if (btnTomarFoto != null) btnTomarFoto.setText("📷 Tomar Foto");
@@ -435,9 +475,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         });
     }
 
-    /**
-     * Carga las publicaciones activas del usuario en sesión desde SQLite utilizando consultas parametrizadas en segundo plano.
-     */
     private void cargarMisPublicaciones() {
         if (getContext() == null || !isAdded()) return;
 
@@ -517,11 +554,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         });
     }
 
-    /**
-     * Muestra un diálogo para editar texto, categoría y documento en segundo plano.
-     *
-     * @param publicacion Publicación que se va a modificar.
-     */
     @Override
     public void onEditar(Publicacion publicacion) {
         uriArchivoEdicion = null;
@@ -539,11 +571,9 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         layout.addView(inputMensaje);
 
         final Spinner spinnerEditCategoria = new Spinner(getContext());
-
         ArrayAdapter<CategoriaItem> adapterEdit = new ArrayAdapter<>(getContext(), android.R.layout.simple_spinner_item, listaCategoriasCrear);
         adapterEdit.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
         spinnerEditCategoria.setAdapter(adapterEdit);
-
         layout.addView(spinnerEditCategoria);
 
         final Button btnCambiarArchivo = new Button(getContext());
@@ -570,6 +600,8 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
             }
 
             Uri uriEdicionFinal = uriArchivoEdicion;
+            String mensajeAnterior = publicacion.getMensaje();
+            String docAnterior = publicacion.getNombreDocumento();
 
             ExecutorService executor = Executors.newSingleThreadExecutor();
             Handler handler = new Handler(Looper.getMainLooper());
@@ -588,8 +620,11 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
                         DocuFindContract.TablaPublicacion.COLUMN_ID + " = ?",
                         new String[]{String.valueOf(publicacion.getId())});
 
+                String nuevoNombreArchivo = null;
+                String nuevaUrlNube = null;
+
                 if (uriEdicionFinal != null) {
-                    String nuevoNombreArchivo = obtenerNombreArchivo(uriEdicionFinal);
+                    nuevoNombreArchivo = obtenerNombreArchivo(uriEdicionFinal);
                     String nuevaRutaFisica = guardarArchivoEnAlmacenamiento(uriEdicionFinal, nuevoNombreArchivo);
 
                     if (nuevaRutaFisica != null) {
@@ -602,14 +637,18 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
                         db.update(DocuFindContract.TablaDocumentos.TABLE_NAME, valuesDoc,
                                 DocuFindContract.TablaDocumentos.COLUMN_ID + " = ?",
                                 new String[]{String.valueOf(publicacion.getIdDocumento())});
+
+                        String nombreLimpioNube = System.currentTimeMillis() + "_" + nuevoNombreArchivo.replaceAll("[^a-zA-Z0-9._-]", "_");
+                        nuevaUrlNube = SupabaseStorageHelper.subirArchivo(new File(nuevaRutaFisica), nombreLimpioNube);
                     }
                 }
-
                 db.close();
+
+                // Sincronizar actualización en Firebase Realtime Database
+                sincronizarEdicionEnFirebase(mensajeAnterior, docAnterior, nuevoMensaje, nuevaCat.id, nuevoNombreArchivo, nuevaUrlNube);
 
                 handler.post(() -> {
                     if (getContext() == null || !isAdded()) return;
-
                     cargarMisPublicaciones();
                     Toast.makeText(getContext(), "Publicación actualizada", Toast.LENGTH_SHORT).show();
                 });
@@ -620,11 +659,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         builder.show();
     }
 
-    /**
-     * Realiza el borrado lógico de una publicación cambiando su estado a inactivo (0) en segundo plano.
-     *
-     * @param publicacion Publicación que se va a eliminar.
-     */
     @Override
     public void onEliminar(Publicacion publicacion) {
         if (getContext() == null) return;
@@ -647,22 +681,70 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
 
             db.close();
 
+            // Eliminar nodo correspondiente en Firebase Realtime Database
+            eliminarEnFirebase(publicacion.getMensaje(), publicacion.getNombreDocumento());
+
             handler.post(() -> {
                 if (getContext() == null || !isAdded()) return;
-
                 cargarMisPublicaciones();
                 Toast.makeText(getContext(), "Publicación eliminada", Toast.LENGTH_SHORT).show();
             });
         });
     }
 
+    private void sincronizarEdicionEnFirebase(String mensajeViejo, String docViejo, String nuevoMensaje, int nuevaCatId, String nuevoDoc, String nuevaUrl) {
+        FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
+        if (user == null) return;
 
+        DatabaseReference pubRef = FirebaseDatabase.getInstance().getReference("publicaciones");
+        pubRef.orderByChild("uidUsuario").equalTo(user.getUid())
+                .addListenerForSingleValueEvent(new ValueEventListener() {
+                    @Override
+                    public void onDataChange(@NonNull DataSnapshot snapshot) {
+                        for (DataSnapshot child : snapshot.getChildren()) {
+                            Publicacion p = child.getValue(Publicacion.class);
+                            if (p != null && mensajeViejo.equals(p.getMensaje()) && docViejo.equals(p.getNombreDocumento())) {
+                                Map<String, Object> updates = new HashMap<>();
+                                updates.put("mensaje", nuevoMensaje);
+                                updates.put("idCategoria", nuevaCatId);
+                                if (nuevoDoc != null && nuevaUrl != null) {
+                                    updates.put("nombreDocumento", nuevoDoc);
+                                    updates.put("rutaDocumento", nuevaUrl);
+                                }
+                                child.getRef().updateChildren(updates);
+                                break;
+                            }
+                        }
+                    }
 
-    /**
-     * Copia un archivo de origen (PDF) hacia el almacenamiento interno de la app.
-     * Si el archivo ya existe dentro de la carpeta local (como las fotos capturadas por la cámara),
-     * retorna la ruta directamente sin sobrescribirlo.
-     */
+                    @Override
+                    public void onCancelled(@NonNull DatabaseError error) { }
+                });
+    }
+
+    private void eliminarEnFirebase(String mensaje, String nombreDoc) {
+        FirebaseUser user = FirebaseAuth.getInstance().getCurrentUser();
+        if (user == null) return;
+
+        DatabaseReference pubRef = FirebaseDatabase.getInstance().getReference("publicaciones");
+        pubRef.orderByChild("uidUsuario").equalTo(user.getUid())
+                .addListenerForSingleValueEvent(new ValueEventListener() {
+                    @Override
+                    public void onDataChange(@NonNull DataSnapshot snapshot) {
+                        for (DataSnapshot child : snapshot.getChildren()) {
+                            Publicacion p = child.getValue(Publicacion.class);
+                            if (p != null && mensaje.equals(p.getMensaje()) && nombreDoc.equals(p.getNombreDocumento())) {
+                                child.getRef().removeValue();
+                                break;
+                            }
+                        }
+                    }
+
+                    @Override
+                    public void onCancelled(@NonNull DatabaseError error) { }
+                });
+    }
+
     private String guardarArchivoEnAlmacenamiento(Uri uri, String nombre) {
         if (getContext() == null || uri == null) return null;
 
@@ -672,12 +754,10 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         }
         File destino = new File(carpeta, nombre);
 
-        // Si el archivo ya fue escrito en la carpeta por la cámara, devolvemos su ruta directa
         if (destino.exists() && destino.length() > 0) {
             return destino.getAbsolutePath();
         }
 
-        // Si es un archivo externo (ej. un PDF seleccionado desde otra app), realizamos la copia
         try (InputStream in = requireContext().getContentResolver().openInputStream(uri);
              FileOutputStream out = new FileOutputStream(destino)) {
             byte[] buffer = new byte[1024];
@@ -692,13 +772,6 @@ public class HomeFragment extends Fragment implements PublicacionAdapter.OnPubli
         }
     }
 
-
-    /**
-     * Obtiene el nombre con extensión de un archivo utilizando su Uri (content:// o file://).
-     *
-     * @param uri Uri del archivo.
-     * @return Nombre extraído del archivo o null si no es posible determinarlo.
-     */
     private String obtenerNombreArchivo(Uri uri) {
         if (getContext() == null || uri == null) return null;
         String res = null;
