@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "306219456488",
+    "project_id": "docufind-13972",
+    "storage_bucket": "docufind-13972.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:306219456488:android:ab1ee2b99187a2835c365d",
+        "android_client_info": {
+          "package_name": "com.example.docufind"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBPRzz3Y_MZv7l6OHB6-M9l7vq-u5Y02sA"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
