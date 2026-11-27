@@ -6,33 +6,53 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:background="#2B0508"
+    android:padding="24dp"
     tools:context=".Fragments.ConfiguracionesFragment">
-
 
     <TextView
         android:id="@+id/textHomeTitulo"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
+        android:layout_marginTop="16dp"
         android:text="Configuraciones del Sistema"
         android:textColor="#F5EBE0"
         android:textSize="24sp"
         android:textStyle="bold"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toTopOf="parent" />
+
+    <TextView
+        android:id="@+id/textSubtituloConfig"
+        android:layout_width="0dp"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:gravity="center"
+        android:text="Gestiona tu sesión activa en DocuFind Cloud y sincronización local."
+        android:textColor="#D5BDAF"
+        android:textSize="14sp"
+        app:layout_constraintEnd_toEndOf="parent"
+        app:layout_constraintStart_toStartOf="parent"
+        app:layout_constraintTop_toBottomOf="@id/textHomeTitulo" />
+
+    <com.google.android.material.button.MaterialButton
+        android:id="@+id/btnCerrarSesion"
+        android:layout_width="0dp"
+        android:layout_height="54dp"
+        android:layout_marginBottom="32dp"
+        android:text="Cerrar Sesión"
+        android:textColor="#F5EBE0"
+        android:textSize="16sp"
+        android:textStyle="bold"
+        app:backgroundTint="#8C1D24"
+        app:cornerRadius="12dp"
+        app:icon="@android:drawable/ic_lock_power_off"
+        app:iconGravity="textStart"
+        app:iconTint="#F5EBE0"
         app:layout_constraintBottom_toBottomOf="parent"
         app:layout_constraintEnd_toEndOf="parent"
-        app:layout_constraintHorizontal_bias="0.492"
         app:layout_constraintStart_toStartOf="parent"
-        app:layout_constraintTop_toTopOf="parent"
-        app:layout_constraintVertical_bias="0.024" />
-
-
-
-
-
-
-
-
-
-
-
+        app:strokeColor="#F5EBE0"
+        app:strokeWidth="1dp" />
 
 </androidx.constraintlayout.widget.ConstraintLayout>

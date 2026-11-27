@@ -3,8 +3,6 @@ package com.example.docufind.Adaptadores;
 import android.content.ActivityNotFoundException;
 import android.content.Context;
 import android.content.Intent;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.net.Uri;
 import android.view.LayoutInflater;
 import android.view.View;
@@ -18,6 +16,7 @@ import androidx.annotation.NonNull;
 import androidx.core.content.FileProvider;
 import androidx.recyclerview.widget.RecyclerView;
 
+import com.bumptech.glide.Glide;
 import com.example.docufind.Modelos.Publicacion;
 import com.example.docufind.R;
 
@@ -26,8 +25,7 @@ import java.util.List;
 
 /**
  * Adaptador para el {@link RecyclerView} encargado de gestionar y renderizar la lista de publicaciones.
- * Maneja la visualización diferenciada entre archivos PDF y fotografías a tamaño completo,
- * así como los eventos de interacción (abrir, editar y eliminar).
+ * Soporta rutas locales (SQLite/FileProvider) y enlaces HTTPS remotos (Supabase Storage / Firebase).
  */
 public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.PublicacionViewHolder> {
 
@@ -36,33 +34,11 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
     private final boolean esVistaPropia;
     private final OnPublicacionListener listener;
 
-    /**
-     * Interfaz de comunicación para capturar y gestionar las acciones sobre una publicación.
-     */
     public interface OnPublicacionListener {
-        /**
-         * Notifica la solicitud de edición de una publicación.
-         *
-         * @param publicacion Objeto {@link Publicacion} a modificar.
-         */
         void onEditar(Publicacion publicacion);
-
-        /**
-         * Notifica la solicitud de eliminación de una publicación.
-         *
-         * @param publicacion Objeto {@link Publicacion} a eliminar.
-         */
         void onEliminar(Publicacion publicacion);
     }
 
-    /**
-     * Constructor del adaptador.
-     *
-     * @param listaPublicaciones Lista de publicaciones a renderizar en la vista.
-     * @param context Contexto de la aplicación o actividad que invoca al adaptador.
-     * @param esVistaPropia {@code true} si la vista pertenece al usuario en sesión (habilita botones de acción), {@code false} en caso contrario.
-     * @param listener Implementación de {@link OnPublicacionListener} para responder a los eventos de usuario.
-     */
     public PublicacionAdapter(List<Publicacion> listaPublicaciones, Context context, boolean esVistaPropia, OnPublicacionListener listener) {
         this.listaPublicaciones = listaPublicaciones;
         this.context = context;
@@ -70,13 +46,6 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
         this.listener = listener;
     }
 
-    /**
-     * Infla la vista del elemento individual e instancia el ViewHolder correspondiente.
-     *
-     * @param parent Vista padre en la que se integrará el elemento.
-     * @param viewType Tipo de vista del elemento.
-     * @return Nueva instancia de {@link PublicacionViewHolder}.
-     */
     @NonNull
     @Override
     public PublicacionViewHolder onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
@@ -84,27 +53,22 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
         return new PublicacionViewHolder(view);
     }
 
-    /**
-     * Vincula los datos de un objeto {@link Publicacion} con los elementos de interfaz del ViewHolder.
-     * Aplica la lógica de visibilidad condicional según el tipo de archivo (PDF o fotografía).
-     *
-     * @param holder Contenedor de vistas {@link PublicacionViewHolder}.
-     * @param position Posición del elemento dentro de la lista.
-     */
     @Override
     public void onBindViewHolder(@NonNull PublicacionViewHolder holder, int position) {
         Publicacion pub = listaPublicaciones.get(position);
 
-        holder.textAutor.setText(pub.getNombreAutor());
+        holder.textAutor.setText(pub.getNombreUsuario());
         holder.textMensaje.setText(pub.getMensaje());
         holder.textDocNombre.setText(pub.getNombreDocumento());
 
         String ruta = pub.getRutaDocumento();
         if (ruta != null && !ruta.isEmpty()) {
             String rutaLower = ruta.toLowerCase();
+            // Limpiar posibles parámetros de consulta en URLs para evaluar la extensión
+            String rutaSinQuery = rutaLower.contains("?") ? rutaLower.substring(0, rutaLower.indexOf("?")) : rutaLower;
+            boolean esUrlRemota = rutaLower.startsWith("http://") || rutaLower.startsWith("https://");
 
-            if (rutaLower.endsWith(".pdf")) {
-                // Muestra el contenedor de PDF y oculta la imagen completa
+            if (rutaSinQuery.endsWith(".pdf")) {
                 holder.layoutDocContainer.setVisibility(View.VISIBLE);
                 if (holder.imgFotoFull != null) holder.imgFotoFull.setVisibility(View.GONE);
 
@@ -112,18 +76,27 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
                     holder.imgDocPreview.setImageResource(android.R.drawable.ic_menu_agenda);
                     holder.imgDocPreview.setScaleType(ImageView.ScaleType.FIT_CENTER);
                 }
-            } else if (rutaLower.endsWith(".jpg") || rutaLower.endsWith(".jpeg") || rutaLower.endsWith(".png")) {
-                // Oculta el contenedor de PDF y muestra la fotografía a tamaño completo
+            } else if (rutaSinQuery.endsWith(".jpg") || rutaSinQuery.endsWith(".jpeg") || rutaSinQuery.endsWith(".png") || rutaSinQuery.endsWith(".webp")) {
                 holder.layoutDocContainer.setVisibility(View.GONE);
 
                 if (holder.imgFotoFull != null) {
-                    File archivoFoto = new File(ruta);
-                    if (archivoFoto.exists()) {
-                        Bitmap bitmap = BitmapFactory.decodeFile(archivoFoto.getAbsolutePath());
-                        holder.imgFotoFull.setImageBitmap(bitmap);
+                    if (esUrlRemota) {
+                        // Carga asíncrona desde URL HTTPS (Supabase Storage)
                         holder.imgFotoFull.setVisibility(View.VISIBLE);
+                        Glide.with(context)
+                                .load(ruta)
+                                .into(holder.imgFotoFull);
                     } else {
-                        holder.imgFotoFull.setVisibility(View.GONE);
+                        // Carga segura desde archivo local del dispositivo
+                        File archivoFoto = new File(ruta);
+                        if (archivoFoto.exists()) {
+                            holder.imgFotoFull.setVisibility(View.VISIBLE);
+                            Glide.with(context)
+                                    .load(archivoFoto)
+                                    .into(holder.imgFotoFull);
+                        } else {
+                            holder.imgFotoFull.setVisibility(View.GONE);
+                        }
                     }
                 }
             } else {
@@ -158,10 +131,9 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
     }
 
     /**
-     * Abre un archivo local (PDF o imagen) mediante {@link FileProvider} e Intents implícitos.
-     * Evalúa la extensión para asignar el tipo MIME correspondiente y lanzar la app adecuada.
+     * Abre tanto URLs públicas HTTPS (nube) como archivos locales mediante FileProvider.
      *
-     * @param rutaArchivo Ruta física absoluta del archivo almacenado.
+     * @param rutaArchivo Ruta física absoluta o URL HTTPS del archivo.
      */
     private void abrirDocumento(String rutaArchivo) {
         if (rutaArchivo == null || rutaArchivo.isEmpty()) {
@@ -169,14 +141,22 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
             return;
         }
 
-        File archivo = new File(rutaArchivo);
-        if (!archivo.exists()) {
-            Toast.makeText(context, "El archivo físico ya no existe", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
         try {
-            Uri uriSegura = FileProvider.getUriForFile(context, context.getPackageName() + ".provider", archivo);
+            // 1. Si es un enlace en la nube (Supabase Storage), abrir mediante Intent ACTION_VIEW
+            if (rutaArchivo.startsWith("http://") || rutaArchivo.startsWith("https://")) {
+                Intent intentWeb = new Intent(Intent.ACTION_VIEW, Uri.parse(rutaArchivo));
+                context.startActivity(intentWeb);
+                return;
+            }
+
+            // 2. Si es un archivo local, validar existencia y compartir URI con FileProvider
+            File archivo = new File(rutaArchivo);
+            if (!archivo.exists()) {
+                Toast.makeText(context, "El archivo físico ya no existe", Toast.LENGTH_SHORT).show();
+                return;
+            }
+
+            Uri uriSegura = FileProvider.getUriForFile(context, context.getPackageName() + ".fileprovider", archivo);
             Intent intent = new Intent(Intent.ACTION_VIEW);
 
             String mimeType = "*/*";
@@ -202,30 +182,17 @@ public class PublicacionAdapter extends RecyclerView.Adapter<PublicacionAdapter.
         }
     }
 
-    /**
-     * Retorna el número total de publicaciones presentes en la lista.
-     *
-     * @return Cantidad de elementos de la lista.
-     */
     @Override
     public int getItemCount() {
         return listaPublicaciones.size();
     }
 
-    /**
-     * Clase contenedora que mantiene las referencias a los componentes visuales de un elemento.
-     */
     public static class PublicacionViewHolder extends RecyclerView.ViewHolder {
         TextView textAutor, textMensaje, textDocNombre;
         View layoutDocContainer;
         ImageButton btnEditar, btnEliminar;
         ImageView imgDocPreview, imgFotoFull;
 
-        /**
-         * Constructor del ViewHolder. Inicializa la vinculación de vistas mediante sus identificadores XML.
-         *
-         * @param itemView Vista del elemento individual.
-         */
         public PublicacionViewHolder(@NonNull View itemView) {
             super(itemView);
             textAutor = itemView.findViewById(R.id.textPubAutor);
